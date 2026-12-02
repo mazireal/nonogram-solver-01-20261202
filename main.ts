@@ -386,7 +386,7 @@ interface SolveResult {
   minU: number;
 }
 
-const PROBE_CANDIDATES = 300;
+const PROBE_CANDIDATES = 100;
 const SHRINK_CAP = 1000000;
 const SHRINK_THRESHOLD = 10;
 const CACHE_CAP = 1000000;
@@ -432,8 +432,8 @@ class Solver {
   private conflictLine = -1;
   private conflictClause = -1;
   private shrinkBudget = 0;
-  private lineCache = new Map<string, Int8Array | null>();
-  private shrinkCache = new Map<string, boolean>();
+  private lineCache = new Map<number, { h2: number; v: Int8Array | null }>();
+  private shrinkCache = new Map<number, { h2: number; v: boolean }>();
   private workBudget = 0;
   private lubyIdx = 0;
   private conflictsAtRestart = 0;
@@ -563,16 +563,16 @@ class Solver {
     const line = this.lines[li];
     const n = line.n;
     this.work++;
-    const key = li + ':' + this.lineHash1[li] + ':' + this.lineHash2[li];
+    const key = li * 4294967296 + (this.lineHash1[li] >>> 0);
     const hit = this.lineCache.get(key);
-    if (hit !== undefined) {
-      if (hit === null) return false;
-      this.forcedBuf.set(hit);
+    if (hit !== undefined && hit.h2 === this.lineHash2[li]) {
+      if (hit.v === null) return false;
+      this.forcedBuf.set(hit.v);
       return true;
     }
     const ok = lineBitset(n, line.blocks, lc, this.bsScratch, this.forcedBuf);
     if (this.lineCache.size > CACHE_CAP) this.lineCache.clear();
-    this.lineCache.set(key, ok ? Int8Array.from(this.forcedBuf.subarray(0, n)) : null);
+    this.lineCache.set(key, { h2: this.lineHash2[li], v: ok ? Int8Array.from(this.forcedBuf.subarray(0, n)) : null });
     return ok;
   }
 
@@ -704,15 +704,15 @@ class Solver {
     }
     const idx = v < 0 ? -1 : (line.pos.get(v) as number);
     const want = v < 0 ? 0 : this.val[v] === 1 ? 1 : 2;
-    const key = li + ':' + h1 + ':' + h2 + ':' + idx + ':' + want;
+    const key = (li * 512 + (idx + 1) * 4 + want) * 4294967296 + (h1 >>> 0);
     const hit = this.shrinkCache.get(key);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined && hit.h2 === h2) return hit.v;
     const res =
       v < 0
         ? !lineBitsetPartial(line.n, line.blocks, lc, this.bsScratch, 0, -1, 0)
         : lineBitsetPartial(line.n, line.blocks, lc, this.bsScratch, 1, idx, want);
     if (this.shrinkCache.size > CACHE_CAP) this.shrinkCache.clear();
-    this.shrinkCache.set(key, res);
+    this.shrinkCache.set(key, { h2, v: res });
     return res;
   }
 
@@ -1047,9 +1047,9 @@ class Solver {
 // (ranked by conflicts per work unit, then by fewest unknowns reached).
 // ---------------------------------------------------------------------------
 
-const TOTAL_WORK = 5800000;
+const TOTAL_WORK = 3200000;
 const SMALL_CAP = 600000;
-const PROBE_WORK = 650000;
+const PROBE_WORK = 200000;
 const SMALL_AREA = 2500;
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -1099,14 +1099,17 @@ const unsolved = large
   .sort((a, b) => {
     const ra = results.get(a.id) as SolveResult;
     const rb = results.get(b.id) as SolveResult;
-    const ka = ra.work > 0 ? ra.conflicts / ra.work : 0;
-    const kb = rb.work > 0 ? rb.conflicts / rb.work : 0;
-    return kb - ka || ra.minU - rb.minU;
+    return ra.minU - rb.minU || rb.conflicts - ra.conflicts;
   });
 
-for (const { id, puzzle } of unsolved) {
-  if (remaining <= 100000) break;
-  run(id, puzzle, remaining);
+for (let round = 0; round < 3; round++) {
+  const pending = unsolved.filter(({ id }) => !results.get(id)?.ok);
+  if (pending.length === 0 || remaining <= 100000) break;
+  for (let i = 0; i < pending.length; i++) {
+    if (remaining <= 100000) break;
+    const share = i === 0 ? remaining : Math.floor(remaining / (pending.length - i));
+    run(pending[i].id, pending[i].puzzle, Math.min(Math.max(share, 200000), remaining));
+  }
 }
 
 for (const { id, puzzle } of puzzles) {
