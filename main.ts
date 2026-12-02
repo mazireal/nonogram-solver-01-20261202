@@ -581,10 +581,11 @@ class Solver {
     {
       let seed = 0x9e3779b9;
       const rnd = (): number => {
-        seed ^= seed << 13;
-        seed ^= seed >>> 17;
-        seed ^= seed << 5;
-        return seed | 0;
+        seed = (seed + 0x9e3779b9) | 0;
+        let z = seed;
+        z = Math.imul(z ^ (z >>> 16), 0x85ebca6b);
+        z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35);
+        return (z ^ (z >>> 16)) | 0;
       };
       for (let i = 0; i < this.nVars * 2; i++) {
         this.rand1[i] = rnd();
