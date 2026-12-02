@@ -1,4 +1,4 @@
-// Nonogram solver in pure TypeScript: GAC line propagation (bitset line
+// Nonogram solver in pure TypeScript: GAC line propagation (precomputed-automaton line
 // solver) with CDCL learning, reason shrinking, and probing. Work is
 // budgeted by solver work units (line analyses plus reason-shrink tests),
 // never by the clock, so two executions write identical bytes. Small
@@ -26,337 +26,419 @@ function parsePuzzle(text: string): Puzzle {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Bitset line GAC solver. Words: 3 x uint32 (96 bits). Boundaries 0..n.
-// Cell states: 0 unknown, 1 filled, 2 empty. Forced states written to out.
-// Returns false on contradiction. Valid for n <= 95.
-// ---------------------------------------------------------------------------
-
-function shl3(d: Int32Array, doff: number, s: Int32Array, soff: number, sh: number): void {
-  const ws = sh >> 5;
-  const bs = sh & 31;
-  for (let i = 2; i >= 0; i--) {
-    const j = i - ws;
-    let v = 0;
-    if (j >= 0) {
-      v = s[soff + j] << bs;
-      if (bs && j > 0) v |= s[soff + j - 1] >>> (32 - bs);
-    }
-    d[doff + i] = v;
-  }
+// Precomputed automaton line solver. States are laid out per block as
+// start_j, run_1..run_bj, followed by one accept state, so both the fill
+// transition and the block-ending empty transition are a left shift by one
+// under different masks. Four words cover every valid clue for n <= 126.
+interface AutoScratch {
+  F: Int32Array;
+  B: Int32Array;
+  F3: Int32Array;
+  B3: Int32Array;
 }
 
-function shr3(d: Int32Array, doff: number, s: Int32Array, soff: number, sh: number): void {
-  const ws = sh >> 5;
-  const bs = sh & 31;
-  for (let i = 0; i < 3; i++) {
-    const j = i + ws;
-    let v = 0;
-    if (j < 3) {
-      v = s[soff + j] >>> bs;
-      if (bs && j < 2) v |= s[soff + j + 1] << (32 - bs);
-    }
-    d[doff + i] = v;
-  }
-}
-
-interface BitsetScratch {
-  CF: Int32Array;
-  CE: Int32Array;
-  EB: Int32Array;
-  P: Int32Array;
-  Q: Int32Array;
-  R: Int32Array;
-  S: Int32Array;
-  SM: Int32Array;
-  EM: Int32Array;
-  END: Int32Array;
-  t1: Int32Array;
-  t2: Int32Array;
-  t3: Int32Array;
-  cover: Int32Array;
-  canE: Int32Array;
-}
-
-function makeScratch(maxK: number): BitsetScratch {
+function makeAutoScratch(maxN: number): AutoScratch {
   return {
-    CF: new Int32Array(3),
-    CE: new Int32Array(3),
-    EB: new Int32Array(3),
-    P: new Int32Array(21),
-    Q: new Int32Array(21),
-    R: new Int32Array((maxK + 1) * 3),
-    S: new Int32Array((maxK + 1) * 3),
-    SM: new Int32Array(maxK * 3),
-    EM: new Int32Array(maxK * 3),
-    END: new Int32Array(maxK * 3),
-    t1: new Int32Array(3),
-    t2: new Int32Array(3),
-    t3: new Int32Array(3),
-    cover: new Int32Array(3),
-    canE: new Int32Array(3),
+    F: new Int32Array((maxN + 1) * 4),
+    B: new Int32Array((maxN + 1) * 4),
+    F3: new Int32Array((maxN + 1) * 3),
+    B3: new Int32Array((maxN + 1) * 3),
   };
 }
 
-function extendFwd(X: Int32Array, xo: number, P: Int32Array, t: Int32Array): void {
-  for (let it = 0; it < 6; it++) {
-    shl3(t, 0, X, xo, 1);
-    let changed = false;
-    for (let i = 0; i < 3; i++) {
-      const nv = X[xo + i] | (t[i] & P[i]);
-      if (nv !== X[xo + i]) {
-        X[xo + i] = nv;
-        changed = true;
-      }
-    }
-    if (!changed) return;
+function buildAuto(blocks: number[]): Int32Array {
+  const auto = new Int32Array(21);
+  let base = 0;
+  const setBit = (maskOff: number, state: number): void => {
+    auto[maskOff + (state >> 5)] |= 1 << (state & 31);
+  };
+  for (let j = 0; j < blocks.length; j++) {
+    const b = blocks[j];
+    setBit(0, base);
+    for (let r = 0; r < b; r++) setBit(4, base + r);
+    setBit(8, base + b);
+    base += b + 1;
   }
-  for (let si = 2; si < 7; si++) {
-    shl3(t, 0, X, xo, 1 << si);
-    const po = si * 3;
-    for (let i = 0; i < 3; i++) X[xo + i] |= t[i] & P[po + i];
-  }
+  setBit(0, base);
+  setBit(12, base);
+  if (blocks.length > 0) setBit(12, base - 1);
+  for (let i = 0; i < 4; i++) auto[16 + i] = auto[4 + i] | auto[8 + i];
+  auto[20] = base + 1 <= 96 ? 3 : 4;
+  return auto;
 }
 
-function extendBack(X: Int32Array, xo: number, Q: Int32Array, t: Int32Array): void {
-  for (let it = 0; it < 6; it++) {
-    shr3(t, 0, X, xo, 1);
-    let changed = false;
-    for (let i = 0; i < 3; i++) {
-      const nv = X[xo + i] | (t[i] & Q[i]);
-      if (nv !== X[xo + i]) {
-        X[xo + i] = nv;
-        changed = true;
-      }
-    }
-    if (!changed) return;
-  }
-  for (let si = 2; si < 7; si++) {
-    shr3(t, 0, X, xo, 1 << si);
-    const po = si * 3;
-    for (let i = 0; i < 3; i++) X[xo + i] |= t[i] & Q[po + i];
-  }
-}
-
-function lineBitset(n: number, blocks: number[], cells: Int8Array, sc: BitsetScratch, out: Int8Array): boolean {
-  const k = blocks.length;
-  const { CF, CE, EB, P, Q, R, S, SM, EM, END, t1, t2, t3, cover, canE } = sc;
-  CF[0] = CF[1] = CF[2] = 0;
-  CE[0] = CE[1] = CE[2] = 0;
+function lineAuto3(n: number, auto: Int32Array, cells: Int8Array, sc: AutoScratch, out: Int8Array): boolean {
+  const F = sc.F3;
+  const B = sc.B3;
+  const g0 = auto[0], g1 = auto[1], g2 = auto[2];
+  const f0 = auto[4], f1 = auto[5], f2 = auto[6];
+  const e0 = auto[8], e1 = auto[9], e2 = auto[10];
+  const a0m = auto[16], a1m = auto[17], a2m = auto[18];
+  F[0] = 1; F[1] = 0; F[2] = 0;
   for (let i = 0; i < n; i++) {
-    if (cells[i] !== 2) CF[i >> 5] |= 1 << (i & 31);
-    if (cells[i] !== 1) CE[i >> 5] |= 1 << (i & 31);
-  }
-  shl3(EB, 0, CE, 0, 1);
-  P[0] = EB[0];
-  P[1] = EB[1];
-  P[2] = EB[2];
-  for (let si = 1; si < 7; si++) {
-    shl3(t1, 0, P, (si - 1) * 3, 1 << (si - 1));
-    for (let i = 0; i < 3; i++) P[si * 3 + i] = P[(si - 1) * 3 + i] & t1[i];
-  }
-  Q[0] = CE[0];
-  Q[1] = CE[1];
-  Q[2] = CE[2];
-  for (let si = 1; si < 7; si++) {
-    shr3(t1, 0, Q, (si - 1) * 3, 1 << (si - 1));
-    for (let i = 0; i < 3; i++) Q[si * 3 + i] = Q[(si - 1) * 3 + i] & t1[i];
-  }
-  const nWord = n >> 5;
-  const nBit = 1 << (n & 31);
-  S.fill(0);
-  S[k * 3 + nWord] |= nBit;
-  extendBack(S, k * 3, Q, t1);
-  for (let j = k - 1; j >= 0; j--) {
-    const b = blocks[j];
-    shr3(t1, 0, S, (j + 1) * 3, 1);
-    for (let i = 0; i < 3; i++) t1[i] &= CE[i];
-    if (j + 1 === k) t1[nWord] |= nBit;
-    shr3(EM, j * 3, t1, 0, b);
-    const smo = j * 3;
-    SM[smo] = CF[0];
-    SM[smo + 1] = CF[1];
-    SM[smo + 2] = CF[2];
-    for (let t = 1; t < b; t++) {
-      shr3(t2, 0, CF, 0, t);
-      for (let i = 0; i < 3; i++) SM[smo + i] &= t2[i];
+    const o = i * 3;
+    const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2];
+    let n0 = 0, n1 = 0, n2 = 0;
+    const c = cells[i];
+    if (c === 0) {
+      const a0 = x0 & a0m, a1 = x1 & a1m, a2 = x2 & a2m;
+      n0 = (x0 & g0) | (a0 << 1);
+      n1 = (x1 & g1) | (a1 << 1) | (a0 >>> 31);
+      n2 = (x2 & g2) | (a2 << 1) | (a1 >>> 31);
+    } else if (c === 1) {
+      const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2;
+      n0 = a0 << 1;
+      n1 = (a1 << 1) | (a0 >>> 31);
+      n2 = (a2 << 1) | (a1 >>> 31);
+    } else {
+      const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2;
+      n0 = (x0 & g0) | (a0 << 1);
+      n1 = (x1 & g1) | (a1 << 1) | (a0 >>> 31);
+      n2 = (x2 & g2) | (a2 << 1) | (a1 >>> 31);
     }
-    for (let s = n - b + 1; s < 96; s++) SM[smo + (s >> 5)] &= ~(1 << (s & 31));
-    const sjo = j * 3;
-    for (let i = 0; i < 3; i++) S[sjo + i] = SM[smo + i] & EM[smo + i];
-    extendBack(S, sjo, Q, t1);
+    F[o + 3] = n0; F[o + 4] = n1; F[o + 5] = n2;
+    if ((n0 | n1 | n2) === 0) return false;
   }
-  R.fill(0);
-  R[0] = 1;
-  extendFwd(R, 0, P, t1);
-  for (let j = 0; j < k; j++) {
-    const b = blocks[j];
-    const rjo = j * 3;
-    const smo = j * 3;
-    for (let i = 0; i < 3; i++) t1[i] = R[rjo + i] & SM[smo + i];
-    shl3(t2, 0, t1, 0, b);
-    END[j * 3] = t2[0];
-    END[j * 3 + 1] = t2[1];
-    END[j * 3 + 2] = t2[2];
-    shl3(t3, 0, t2, 0, 1);
-    const rno = (j + 1) * 3;
-    for (let i = 0; i < 3; i++) R[rno + i] = t3[i] & EB[i];
-    if (t2[nWord] & nBit) R[rno + nWord] |= nBit;
-    extendFwd(R, rno, P, t1);
-  }
-  if (!(R[k * 3 + nWord] & nBit)) return false;
-  cover[0] = cover[1] = cover[2] = 0;
-  for (let j = 0; j < k; j++) {
-    const b = blocks[j];
-    const rjo = j * 3;
-    const smo = j * 3;
-    for (let i = 0; i < 3; i++) t1[i] = R[rjo + i] & SM[smo + i] & EM[smo + i];
-    for (let t = 0; t < b; t++) {
-      shl3(t2, 0, t1, 0, t);
-      cover[0] |= t2[0];
-      cover[1] |= t2[1];
-      cover[2] |= t2[2];
+  const no = n * 3;
+  if (((F[no] & auto[12]) | (F[no + 1] & auto[13]) | (F[no + 2] & auto[14])) === 0) return false;
+  B[no] = auto[12]; B[no + 1] = auto[13]; B[no + 2] = auto[14];
+  for (let i = n - 1; i >= 0; i--) {
+    const o = i * 3;
+    const y0 = B[o + 3], y1 = B[o + 4], y2 = B[o + 5];
+    const s0 = (y0 >>> 1) | (y1 << 31);
+    const s1 = (y1 >>> 1) | (y2 << 31);
+    const s2 = y2 >>> 1;
+    let p0 = 0, p1 = 0, p2 = 0;
+    const c = cells[i];
+    if (c === 0) {
+      p0 = (y0 & g0) | (s0 & a0m);
+      p1 = (y1 & g1) | (s1 & a1m);
+      p2 = (y2 & g2) | (s2 & a2m);
+    } else if (c === 1) {
+      p0 = s0 & f0; p1 = s1 & f1; p2 = s2 & f2;
+    } else {
+      p0 = (y0 & g0) | (s0 & e0);
+      p1 = (y1 & g1) | (s1 & e1);
+      p2 = (y2 & g2) | (s2 & e2);
     }
+    B[o] = p0; B[o + 1] = p1; B[o + 2] = p2;
   }
-  cover[0] &= CF[0];
-  cover[1] &= CF[1];
-  cover[2] &= CF[2];
-  canE[0] = canE[1] = canE[2] = 0;
-  for (let j = 0; j <= k; j++) {
-    shr3(t1, 0, S, j * 3, 1);
-    const rjo = j * 3;
-    for (let i = 0; i < 3; i++) {
-      let r = R[rjo + i];
-      if (j > 0) r |= END[(j - 1) * 3 + i];
-      canE[i] |= r & t1[i];
-    }
-  }
-  canE[0] &= CE[0];
-  canE[1] &= CE[1];
-  canE[2] &= CE[2];
   for (let i = 0; i < n; i++) {
-    const cf = (cover[i >> 5] >>> (i & 31)) & 1;
-    const ce = (canE[i >> 5] >>> (i & 31)) & 1;
-    if (!cf && !ce) return false;
-    out[i] = cf && ce ? 0 : cf ? 1 : 2;
+    const o = i * 3;
+    const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2];
+    const y0 = B[o + 3], y1 = B[o + 4], y2 = B[o + 5];
+    let canFill = false;
+    let canEmpty = false;
+    const c = cells[i];
+    if (c !== 2) {
+      const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2;
+      canFill = ((a0 << 1) & y0) !== 0 || (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 || (((a2 << 1) | (a1 >>> 31)) & y2) !== 0;
+    }
+    if (c !== 1) {
+      const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2;
+      canEmpty =
+        ((x0 & g0) & y0) !== 0 || ((x1 & g1) & y1) !== 0 || ((x2 & g2) & y2) !== 0 ||
+        ((a0 << 1) & y0) !== 0 || (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 || (((a2 << 1) | (a1 >>> 31)) & y2) !== 0;
+    }
+    if (!canFill && !canEmpty) return false;
+    out[i] = canFill && canEmpty ? 0 : canFill ? 1 : 2;
   }
   return true;
 }
 
-// Partial line test for shrinking: mode 0 -> true iff the line is
-// satisfiable (forward pass only). mode 1 -> true iff cell vIdx is forced
-// to `want` (1 filled, 2 empty) or the line is unsatisfiable.
-function lineBitsetPartial(
+function lineAutoPartial3(n: number, auto: Int32Array, cells: Int8Array, sc: AutoScratch, mode: number, vIdx: number, want: number): boolean {
+  const F = sc.F3;
+  const B = sc.B3;
+  const g0 = auto[0], g1 = auto[1], g2 = auto[2];
+  const f0 = auto[4], f1 = auto[5], f2 = auto[6];
+  const e0 = auto[8], e1 = auto[9], e2 = auto[10];
+  const a0m = auto[16], a1m = auto[17], a2m = auto[18];
+  const upto = mode === 0 ? n : vIdx;
+  F[0] = 1; F[1] = 0; F[2] = 0;
+  for (let i = 0; i < upto; i++) {
+    const o = i * 3;
+    const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2];
+    let n0 = 0, n1 = 0, n2 = 0;
+    const c = cells[i];
+    if (c === 0) {
+      const a0 = x0 & a0m, a1 = x1 & a1m, a2 = x2 & a2m;
+      n0 = (x0 & g0) | (a0 << 1);
+      n1 = (x1 & g1) | (a1 << 1) | (a0 >>> 31);
+      n2 = (x2 & g2) | (a2 << 1) | (a1 >>> 31);
+    } else if (c === 1) {
+      const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2;
+      n0 = a0 << 1;
+      n1 = (a1 << 1) | (a0 >>> 31);
+      n2 = (a2 << 1) | (a1 >>> 31);
+    } else {
+      const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2;
+      n0 = (x0 & g0) | (a0 << 1);
+      n1 = (x1 & g1) | (a1 << 1) | (a0 >>> 31);
+      n2 = (x2 & g2) | (a2 << 1) | (a1 >>> 31);
+    }
+    F[o + 3] = n0; F[o + 4] = n1; F[o + 5] = n2;
+    if ((n0 | n1 | n2) === 0) return mode === 1;
+  }
+  if (mode === 0) {
+    const no = n * 3;
+    return ((F[no] & auto[12]) | (F[no + 1] & auto[13]) | (F[no + 2] & auto[14])) !== 0;
+  }
+  const no = n * 3;
+  B[no] = auto[12]; B[no + 1] = auto[13]; B[no + 2] = auto[14];
+  for (let i = n - 1; i > vIdx; i--) {
+    const o = i * 3;
+    const y0 = B[o + 3], y1 = B[o + 4], y2 = B[o + 5];
+    const s0 = (y0 >>> 1) | (y1 << 31);
+    const s1 = (y1 >>> 1) | (y2 << 31);
+    const s2 = y2 >>> 1;
+    let p0 = 0, p1 = 0, p2 = 0;
+    const c = cells[i];
+    if (c === 0) {
+      p0 = (y0 & g0) | (s0 & a0m);
+      p1 = (y1 & g1) | (s1 & a1m);
+      p2 = (y2 & g2) | (s2 & a2m);
+    } else if (c === 1) {
+      p0 = s0 & f0; p1 = s1 & f1; p2 = s2 & f2;
+    } else {
+      p0 = (y0 & g0) | (s0 & e0);
+      p1 = (y1 & g1) | (s1 & e1);
+      p2 = (y2 & g2) | (s2 & e2);
+    }
+    B[o] = p0; B[o + 1] = p1; B[o + 2] = p2;
+    if ((p0 | p1 | p2) === 0) return true;
+  }
+  const o = vIdx * 3;
+  const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2];
+  const y0 = B[o + 3], y1 = B[o + 4], y2 = B[o + 5];
+  let canFill = false;
+  let canEmpty = false;
+  const c = cells[vIdx];
+  if (c !== 2) {
+    const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2;
+    canFill = ((a0 << 1) & y0) !== 0 || (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 || (((a2 << 1) | (a1 >>> 31)) & y2) !== 0;
+  }
+  if (c !== 1) {
+    const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2;
+    canEmpty =
+      ((x0 & g0) & y0) !== 0 || ((x1 & g1) & y1) !== 0 || ((x2 & g2) & y2) !== 0 ||
+      ((a0 << 1) & y0) !== 0 || (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 || (((a2 << 1) | (a1 >>> 31)) & y2) !== 0;
+  }
+  if (!canFill && !canEmpty) return true;
+  return want === 1 ? canFill && !canEmpty : canEmpty && !canFill;
+}
+
+function lineAuto(n: number, auto: Int32Array, cells: Int8Array, sc: AutoScratch, out: Int8Array): boolean {
+  if (auto[20] === 3) return lineAuto3(n, auto, cells, sc, out);
+  const F = sc.F;
+  const B = sc.B;
+  const g0 = auto[0], g1 = auto[1], g2 = auto[2], g3 = auto[3];
+  const f0 = auto[4], f1 = auto[5], f2 = auto[6], f3 = auto[7];
+  const e0 = auto[8], e1 = auto[9], e2 = auto[10], e3 = auto[11];
+  F[0] = 1;
+  F[1] = 0;
+  F[2] = 0;
+  F[3] = 0;
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2], x3 = F[o + 3];
+    let n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    const c = cells[i];
+    if (c !== 1) {
+      const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2, a3 = x3 & e3;
+      n0 = (x0 & g0) | (a0 << 1);
+      n1 = (x1 & g1) | (a1 << 1) | (a0 >>> 31);
+      n2 = (x2 & g2) | (a2 << 1) | (a1 >>> 31);
+      n3 = (x3 & g3) | (a3 << 1) | (a2 >>> 31);
+    }
+    if (c !== 2) {
+      const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2, a3 = x3 & f3;
+      n0 |= a0 << 1;
+      n1 |= (a1 << 1) | (a0 >>> 31);
+      n2 |= (a2 << 1) | (a1 >>> 31);
+      n3 |= (a3 << 1) | (a2 >>> 31);
+    }
+    const no = o + 4;
+    F[no] = n0;
+    F[no + 1] = n1;
+    F[no + 2] = n2;
+    F[no + 3] = n3;
+    if ((n0 | n1 | n2 | n3) === 0) return false;
+  }
+  const no = n * 4;
+  if (((F[no] & auto[12]) | (F[no + 1] & auto[13]) | (F[no + 2] & auto[14]) | (F[no + 3] & auto[15])) === 0) return false;
+  B[no] = auto[12];
+  B[no + 1] = auto[13];
+  B[no + 2] = auto[14];
+  B[no + 3] = auto[15];
+  for (let i = n - 1; i >= 0; i--) {
+    const o = i * 4;
+    const y0 = B[o + 4], y1 = B[o + 5], y2 = B[o + 6], y3 = B[o + 7];
+    let p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    const c = cells[i];
+    const s0 = (y0 >>> 1) | (y1 << 31);
+    const s1 = (y1 >>> 1) | (y2 << 31);
+    const s2 = (y2 >>> 1) | (y3 << 31);
+    const s3 = y3 >>> 1;
+    if (c !== 1) {
+      p0 = (y0 & g0) | (s0 & e0);
+      p1 = (y1 & g1) | (s1 & e1);
+      p2 = (y2 & g2) | (s2 & e2);
+      p3 = (y3 & g3) | (s3 & e3);
+    }
+    if (c !== 2) {
+      p0 |= s0 & f0;
+      p1 |= s1 & f1;
+      p2 |= s2 & f2;
+      p3 |= s3 & f3;
+    }
+    B[o] = p0;
+    B[o + 1] = p1;
+    B[o + 2] = p2;
+    B[o + 3] = p3;
+  }
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2], x3 = F[o + 3];
+    const y0 = B[o + 4], y1 = B[o + 5], y2 = B[o + 6], y3 = B[o + 7];
+    let canFill = false;
+    let canEmpty = false;
+    const c = cells[i];
+    if (c !== 2) {
+      const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2, a3 = x3 & f3;
+      canFill =
+        ((a0 << 1) & y0) !== 0 ||
+        (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 ||
+        (((a2 << 1) | (a1 >>> 31)) & y2) !== 0 ||
+        (((a3 << 1) | (a2 >>> 31)) & y3) !== 0;
+    }
+    if (c !== 1) {
+      const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2, a3 = x3 & e3;
+      canEmpty =
+        ((x0 & g0) & y0) !== 0 ||
+        ((x1 & g1) & y1) !== 0 ||
+        ((x2 & g2) & y2) !== 0 ||
+        ((x3 & g3) & y3) !== 0 ||
+        ((a0 << 1) & y0) !== 0 ||
+        (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 ||
+        (((a2 << 1) | (a1 >>> 31)) & y2) !== 0 ||
+        (((a3 << 1) | (a2 >>> 31)) & y3) !== 0;
+    }
+    if (!canFill && !canEmpty) return false;
+    out[i] = canFill && canEmpty ? 0 : canFill ? 1 : 2;
+  }
+  return true;
+}
+
+function lineAutoPartial(
   n: number,
-  blocks: number[],
+  auto: Int32Array,
   cells: Int8Array,
-  sc: BitsetScratch,
+  sc: AutoScratch,
   mode: number,
   vIdx: number,
   want: number,
 ): boolean {
-  const k = blocks.length;
-  const { CF, CE, EB, P, Q, R, S, SM, EM, END, t1, t2, t3 } = sc;
-  CF[0] = CF[1] = CF[2] = 0;
-  CE[0] = CE[1] = CE[2] = 0;
-  for (let i = 0; i < n; i++) {
-    if (cells[i] !== 2) CF[i >> 5] |= 1 << (i & 31);
-    if (cells[i] !== 1) CE[i >> 5] |= 1 << (i & 31);
-  }
-  shl3(EB, 0, CE, 0, 1);
-  P[0] = EB[0];
-  P[1] = EB[1];
-  P[2] = EB[2];
-  for (let si = 1; si < 7; si++) {
-    shl3(t1, 0, P, (si - 1) * 3, 1 << (si - 1));
-    for (let i = 0; i < 3; i++) P[si * 3 + i] = P[(si - 1) * 3 + i] & t1[i];
-  }
-  const nWord = n >> 5;
-  const nBit = 1 << (n & 31);
-  for (let j = 0; j < k; j++) {
-    const b = blocks[j];
-    const smo = j * 3;
-    SM[smo] = CF[0];
-    SM[smo + 1] = CF[1];
-    SM[smo + 2] = CF[2];
-    for (let t = 1; t < b; t++) {
-      shr3(t2, 0, CF, 0, t);
-      for (let i = 0; i < 3; i++) SM[smo + i] &= t2[i];
+  if (auto[20] === 3) return lineAutoPartial3(n, auto, cells, sc, mode, vIdx, want);
+  const F = sc.F;
+  const B = sc.B;
+  const g0 = auto[0], g1 = auto[1], g2 = auto[2], g3 = auto[3];
+  const f0 = auto[4], f1 = auto[5], f2 = auto[6], f3 = auto[7];
+  const e0 = auto[8], e1 = auto[9], e2 = auto[10], e3 = auto[11];
+  const upto = mode === 0 ? n : vIdx;
+  F[0] = 1;
+  F[1] = 0;
+  F[2] = 0;
+  F[3] = 0;
+  for (let i = 0; i < upto; i++) {
+    const o = i * 4;
+    const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2], x3 = F[o + 3];
+    let n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    const c = cells[i];
+    if (c !== 1) {
+      const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2, a3 = x3 & e3;
+      n0 = (x0 & g0) | (a0 << 1);
+      n1 = (x1 & g1) | (a1 << 1) | (a0 >>> 31);
+      n2 = (x2 & g2) | (a2 << 1) | (a1 >>> 31);
+      n3 = (x3 & g3) | (a3 << 1) | (a2 >>> 31);
     }
-    for (let s = n - b + 1; s < 96; s++) SM[smo + (s >> 5)] &= ~(1 << (s & 31));
+    if (c !== 2) {
+      const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2, a3 = x3 & f3;
+      n0 |= a0 << 1;
+      n1 |= (a1 << 1) | (a0 >>> 31);
+      n2 |= (a2 << 1) | (a1 >>> 31);
+      n3 |= (a3 << 1) | (a2 >>> 31);
+    }
+    const no = o + 4;
+    F[no] = n0;
+    F[no + 1] = n1;
+    F[no + 2] = n2;
+    F[no + 3] = n3;
+    if ((n0 | n1 | n2 | n3) === 0) return mode === 1;
   }
-  R.fill(0);
-  R[0] = 1;
-  extendFwd(R, 0, P, t1);
-  for (let j = 0; j < k; j++) {
-    const b = blocks[j];
-    const rjo = j * 3;
-    const smo = j * 3;
-    for (let i = 0; i < 3; i++) t1[i] = R[rjo + i] & SM[smo + i];
-    shl3(t2, 0, t1, 0, b);
-    END[j * 3] = t2[0];
-    END[j * 3 + 1] = t2[1];
-    END[j * 3 + 2] = t2[2];
-    shl3(t3, 0, t2, 0, 1);
-    const rno = (j + 1) * 3;
-    for (let i = 0; i < 3; i++) R[rno + i] = t3[i] & EB[i];
-    if (t2[nWord] & nBit) R[rno + nWord] |= nBit;
-    extendFwd(R, rno, P, t1);
+  if (mode === 0) {
+    const no = n * 4;
+    return ((F[no] & auto[12]) | (F[no + 1] & auto[13]) | (F[no + 2] & auto[14]) | (F[no + 3] & auto[15])) !== 0;
   }
-  const satisfiable = (R[k * 3 + nWord] & nBit) !== 0;
-  if (mode === 0) return satisfiable;
-  if (!satisfiable) return true;
-  Q[0] = CE[0];
-  Q[1] = CE[1];
-  Q[2] = CE[2];
-  for (let si = 1; si < 7; si++) {
-    shr3(t1, 0, Q, (si - 1) * 3, 1 << (si - 1));
-    for (let i = 0; i < 3; i++) Q[si * 3 + i] = Q[(si - 1) * 3 + i] & t1[i];
+  const no = n * 4;
+  B[no] = auto[12];
+  B[no + 1] = auto[13];
+  B[no + 2] = auto[14];
+  B[no + 3] = auto[15];
+  for (let i = n - 1; i > vIdx; i--) {
+    const o = i * 4;
+    const y0 = B[o + 4], y1 = B[o + 5], y2 = B[o + 6], y3 = B[o + 7];
+    let p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    const c = cells[i];
+    const s0 = (y0 >>> 1) | (y1 << 31);
+    const s1 = (y1 >>> 1) | (y2 << 31);
+    const s2 = (y2 >>> 1) | (y3 << 31);
+    const s3 = y3 >>> 1;
+    if (c !== 1) {
+      p0 = (y0 & g0) | (s0 & e0);
+      p1 = (y1 & g1) | (s1 & e1);
+      p2 = (y2 & g2) | (s2 & e2);
+      p3 = (y3 & g3) | (s3 & e3);
+    }
+    if (c !== 2) {
+      p0 |= s0 & f0;
+      p1 |= s1 & f1;
+      p2 |= s2 & f2;
+      p3 |= s3 & f3;
+    }
+    B[o] = p0;
+    B[o + 1] = p1;
+    B[o + 2] = p2;
+    B[o + 3] = p3;
+    if ((p0 | p1 | p2 | p3) === 0) return true;
   }
-  S.fill(0);
-  S[k * 3 + nWord] |= nBit;
-  extendBack(S, k * 3, Q, t1);
-  for (let j = k - 1; j >= 0; j--) {
-    const b = blocks[j];
-    shr3(t1, 0, S, (j + 1) * 3, 1);
-    for (let i = 0; i < 3; i++) t1[i] &= CE[i];
-    if (j + 1 === k) t1[nWord] |= nBit;
-    shr3(EM, j * 3, t1, 0, b);
-    const sjo = j * 3;
-    for (let i = 0; i < 3; i++) S[sjo + i] = SM[sjo + i] & EM[sjo + i];
-    extendBack(S, sjo, Q, t1);
-  }
+  const o = vIdx * 4;
+  const x0 = F[o], x1 = F[o + 1], x2 = F[o + 2], x3 = F[o + 3];
+  const y0 = B[o + 4], y1 = B[o + 5], y2 = B[o + 6], y3 = B[o + 7];
   let canFill = false;
-  if (cells[vIdx] !== 2) {
-    for (let j = 0; j < k && !canFill; j++) {
-      const b = blocks[j];
-      const rjo = j * 3;
-      const smo = j * 3;
-      for (let i = 0; i < 3; i++) t1[i] = R[rjo + i] & SM[smo + i] & EM[smo + i];
-      for (let s = Math.max(0, vIdx - b + 1); s <= Math.min(vIdx, n - b); s++) {
-        if ((t1[s >> 5] >>> (s & 31)) & 1) {
-          canFill = true;
-          break;
-        }
-      }
-    }
-  }
   let canEmpty = false;
-  if (cells[vIdx] !== 1) {
-    for (let j = 0; j <= k; j++) {
-      const rjo = j * 3;
-      let r = (R[rjo + (vIdx >> 5)] >>> (vIdx & 31)) & 1;
-      if (!r && j > 0) r = (END[(j - 1) * 3 + (vIdx >> 5)] >>> (vIdx & 31)) & 1;
-      if (!r) continue;
-      const sBit = (S[j * 3 + ((vIdx + 1) >> 5)] >>> ((vIdx + 1) & 31)) & 1;
-      if (sBit) {
-        canEmpty = true;
-        break;
-      }
-    }
+  const c = cells[vIdx];
+  if (c !== 2) {
+    const a0 = x0 & f0, a1 = x1 & f1, a2 = x2 & f2, a3 = x3 & f3;
+    canFill =
+      ((a0 << 1) & y0) !== 0 ||
+      (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 ||
+      (((a2 << 1) | (a1 >>> 31)) & y2) !== 0 ||
+      (((a3 << 1) | (a2 >>> 31)) & y3) !== 0;
   }
-  if (want === 1) return canFill && !canEmpty;
-  return canEmpty && !canFill;
+  if (c !== 1) {
+    const a0 = x0 & e0, a1 = x1 & e1, a2 = x2 & e2, a3 = x3 & e3;
+    canEmpty =
+      ((x0 & g0) & y0) !== 0 ||
+      ((x1 & g1) & y1) !== 0 ||
+      ((x2 & g2) & y2) !== 0 ||
+      ((x3 & g3) & y3) !== 0 ||
+      ((a0 << 1) & y0) !== 0 ||
+      (((a1 << 1) | (a0 >>> 31)) & y1) !== 0 ||
+      (((a2 << 1) | (a1 >>> 31)) & y2) !== 0 ||
+      (((a3 << 1) | (a2 >>> 31)) & y3) !== 0;
+  }
+  if (!canFill && !canEmpty) return true;
+  return want === 1 ? canFill && !canEmpty : canEmpty && !canFill;
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +453,7 @@ interface Line {
   cells: Int32Array;
   blocks: number[];
   n: number;
-  pos: Map<number, number>;
+  auto: Int32Array;
 }
 
 interface Clause {
@@ -387,9 +469,8 @@ interface SolveResult {
 }
 
 const PROBE_CANDIDATES = 100;
-const SHRINK_CAP = 1000000;
+const SHRINK_CAP = 8000;
 const SHRINK_THRESHOLD = 10;
-const CACHE_CAP = 1000000;
 
 class Solver {
   private w: number;
@@ -398,6 +479,8 @@ class Solver {
   private lines: Line[] = [];
   private varRow: Int32Array;
   private varCol: Int32Array;
+  private posRow: Int32Array;
+  private posCol: Int32Array;
   private lineUnknowns: Int32Array;
   private lineHash1: Int32Array;
   private lineHash2: Int32Array;
@@ -409,6 +492,7 @@ class Solver {
   private reasonLine: Int32Array;
   private reasonClause: Int32Array;
   private activity: Float64Array;
+  private fillProb: Float64Array;
   private phase: Int8Array;
   private seen: Uint8Array;
   private trail: number[] = [];
@@ -420,25 +504,47 @@ class Solver {
   private clauses: Clause[] = [];
   private watchers: number[][];
   private learnts: number[] = [];
-  private bsScratch: BitsetScratch;
+  private bsScratch: AutoScratch;
   private lineCells: Int8Array;
   private forcedBuf: Int8Array;
   private lineQueue: number[] = [];
   private inQueue: Uint8Array;
   work = 0;
   conflicts = 0;
+  dbgLine = 0;
+  dbgShrink = 0;
+  dbgHit = 0;
+  dbgShrinkHit = 0;
+  dbgDecisions = 0;
   private minUnknowns: number;
   private unknowns: number;
   private conflictLine = -1;
   private conflictClause = -1;
   private shrinkBudget = 0;
-  private lineCache = new Map<number, { h2: number; v: Int8Array | null }>();
-  private shrinkCache = new Map<number, { h2: number; v: boolean }>();
+  private lcCap = 1 << 20;
+  private lcH1 = new Int32Array(this.lcCap);
+  private lcH2 = new Int32Array(this.lcCap);
+  private lcLi = new Int32Array(this.lcCap);
+  private lcOff = new Int32Array(this.lcCap);
+  private lcLen = new Int32Array(this.lcCap);
+  private lcNull = new Uint8Array(this.lcCap);
+  private lcUsed = new Uint8Array(this.lcCap);
+  private lcCount = 0;
+  private lcArena = new Int32Array(1 << 20);
+  private lcArenaLen = 0;
+  private scCap = 1 << 21;
+  private scH1 = new Int32Array(this.scCap);
+  private scH2 = new Int32Array(this.scCap);
+  private scMeta = new Int32Array(this.scCap);
+  private scVal = new Uint8Array(this.scCap);
+  private scUsed = new Uint8Array(this.scCap);
+  private scCount = 0;
   private workBudget = 0;
   private lubyIdx = 0;
   private conflictsAtRestart = 0;
-  private reduceAt = 2000;
+  private reduceAt = 20000;
   private solved = false;
+  private started = false;
 
   constructor(p: Puzzle) {
     this.w = p.width;
@@ -448,19 +554,23 @@ class Solver {
     for (let y = 0; y < h; y++) {
       const cells = new Int32Array(w);
       for (let x = 0; x < w; x++) cells[x] = y * w + x;
-      this.lines.push({ cells, blocks: p.rows[y], n: w, pos: new Map() });
+      this.lines.push({ cells, blocks: p.rows[y], n: w, auto: buildAuto(p.rows[y]) });
     }
     for (let x = 0; x < w; x++) {
       const cells = new Int32Array(h);
       for (let y = 0; y < h; y++) cells[y] = y * w + x;
-      this.lines.push({ cells, blocks: p.cols[x], n: h, pos: new Map() });
+      this.lines.push({ cells, blocks: p.cols[x], n: h, auto: buildAuto(p.cols[x]) });
     }
     this.varRow = new Int32Array(this.nVars);
     this.varCol = new Int32Array(this.nVars);
+    this.posRow = new Int32Array(this.nVars);
+    this.posCol = new Int32Array(this.nVars);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         this.varRow[y * w + x] = y;
         this.varCol[y * w + x] = h + x;
+        this.posRow[y * w + x] = x;
+        this.posCol[y * w + x] = y;
       }
     }
     this.lineUnknowns = new Int32Array(this.lines.length);
@@ -483,7 +593,6 @@ class Solver {
     }
     this.lines.forEach((l, i) => {
       this.lineUnknowns[i] = l.n;
-      l.cells.forEach((c, idx) => l.pos.set(c, idx));
     });
     this.val = new Int8Array(this.nVars);
     this.level = new Int32Array(this.nVars);
@@ -491,12 +600,12 @@ class Solver {
     this.reasonLine = new Int32Array(this.nVars).fill(-1);
     this.reasonClause = new Int32Array(this.nVars).fill(-1);
     this.activity = new Float64Array(this.nVars);
+    this.fillProb = new Float64Array(this.nVars).fill(0.5);
     this.phase = new Int8Array(this.nVars).fill(1);
     this.seen = new Uint8Array(this.nVars);
     this.watchers = Array.from({ length: this.nVars * 2 }, () => []);
     const maxN = Math.max(w, h);
-    const maxK = Math.max(...p.rows.map((r) => r.length), ...p.cols.map((c) => c.length), 1);
-    this.bsScratch = makeScratch(maxK);
+    this.bsScratch = makeAutoScratch(maxN);
     this.lineCells = new Int8Array(maxN);
     this.forcedBuf = new Int8Array(maxN);
     this.inQueue = new Uint8Array(this.lines.length);
@@ -506,8 +615,10 @@ class Solver {
   }
 
   private initActivity(): void {
-    const cap = 4096;
-    for (const line of this.lines) {
+    const cap = 1e12;
+    const rowP = new Float64Array(this.nVars).fill(0.5);
+    const colP = new Float64Array(this.nVars).fill(0.5);
+    this.lines.forEach((line, li) => {
       const { n, blocks } = line;
       const k = blocks.length;
       const W = n + 1;
@@ -523,9 +634,43 @@ class Solver {
           F[j * W + i] = Math.min(v, cap);
         }
       }
+      const G = new Float64Array((k + 1) * W);
+      for (let i = 0; i <= n; i++) G[k * W + i] = 1;
+      for (let j = k - 1; j >= 0; j--) {
+        const b = blocks[j];
+        for (let i = n; i >= 0; i--) {
+          let v = i < n ? G[j * W + i + 1] : 0;
+          if (i + b <= n) v += i + b === n ? G[(j + 1) * W + n] : G[(j + 1) * W + i + b + 1];
+          G[j * W + i] = Math.min(v, cap);
+        }
+      }
       const placements = Math.max(1, F[k * W + n]);
-      const add = 1 / placements;
-      for (let i = 0; i < n; i++) this.activity[line.cells[i]] += add;
+      const add = 1 / Math.min(placements, 4096);
+      const probs = new Float64Array(n);
+      for (let j = 0; j < k; j++) {
+        const b = blocks[j];
+        for (let s = 0; s + b <= n; s++) {
+          const prefix = s === 0 ? F[j * W] : F[j * W + s - 1];
+          const suffix = s + b === n ? G[(j + 1) * W + n] : G[(j + 1) * W + s + b + 1];
+          const ways = Math.min(prefix * suffix, cap);
+          for (let c = s; c < s + b; c++) probs[c] += ways;
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const v = line.cells[i];
+        this.activity[v] += add;
+        const p = Math.min(0.999, Math.max(0.001, probs[i] / placements));
+        if (li < this.h) rowP[v] = p;
+        else colP[v] = p;
+      }
+    });
+    for (let v = 0; v < this.nVars; v++) {
+      const rp = rowP[v];
+      const cp = colP[v];
+      const num = rp * cp;
+      const den = num + (1 - rp) * (1 - cp);
+      this.fillProb[v] = den > 0 ? num / den : 0.5;
+      this.phase[v] = this.fillProb[v] >= 0.5 ? 1 : -1;
     }
   }
 
@@ -559,42 +704,80 @@ class Solver {
     this.enqueueLine(this.varCol[v]);
   }
 
-  private lineSolve(li: number, lc: Int8Array): boolean {
-    const line = this.lines[li];
-    const n = line.n;
-    this.work++;
-    const key = li * 4294967296 + (this.lineHash1[li] >>> 0);
-    const hit = this.lineCache.get(key);
-    if (hit !== undefined && hit.h2 === this.lineHash2[li]) {
-      if (hit.v === null) return false;
-      this.forcedBuf.set(hit.v);
-      return true;
-    }
-    const ok = lineBitset(n, line.blocks, lc, this.bsScratch, this.forcedBuf);
-    if (this.lineCache.size > CACHE_CAP) this.lineCache.clear();
-    this.lineCache.set(key, { h2: this.lineHash2[li], v: ok ? Int8Array.from(this.forcedBuf.subarray(0, n)) : null });
-    return ok;
-  }
-
   private analyzeLine(li: number): boolean {
     const line = this.lines[li];
     const { cells, n } = line;
+    this.work++;
+    this.dbgLine++;
+    const h1 = this.lineHash1[li];
+    const h2 = this.lineHash2[li];
+    const mask = this.lcCap - 1;
+    let slot = (h1 ^ Math.imul(h2, 0x85ebca6b) ^ Math.imul(li + 1, 0x27d4eb2d)) & mask;
+    while (this.lcUsed[slot]) {
+      if (this.lcLi[slot] === li && this.lcH1[slot] === h1 && this.lcH2[slot] === h2) break;
+      slot = (slot + 1) & mask;
+    }
+    if (this.lcUsed[slot]) {
+      this.dbgHit++;
+      if (this.lcNull[slot]) {
+        this.conflictLine = li;
+        return false;
+      }
+      const off = this.lcOff[slot];
+      const len = this.lcLen[slot];
+      const arena = this.lcArena;
+      for (let t = 0; t < len; t++) {
+        const code = arena[off + t];
+        const v = cells[code >> 1];
+        if (this.val[v] === 0) this.assign(v, (code & 1) === 0 ? 1 : -1, li, -1);
+      }
+      return true;
+    }
     const lc = this.lineCells;
     for (let i = 0; i < n; i++) {
       const v = this.val[cells[i]];
       lc[i] = v === 0 ? 0 : v === 1 ? 1 : 2;
     }
-    const ok = this.lineSolve(li, lc);
+    const ok = lineAuto(n, line.auto, lc, this.bsScratch, this.forcedBuf);
+    if (this.lcCount > this.lcCap * 0.7) {
+      this.lcUsed.fill(0);
+      this.lcCount = 0;
+      this.lcArenaLen = 0;
+      slot = (h1 ^ Math.imul(h2, 0x85ebca6b) ^ Math.imul(li + 1, 0x27d4eb2d)) & mask;
+      while (this.lcUsed[slot]) slot = (slot + 1) & mask;
+    }
+    this.lcUsed[slot] = 1;
+    this.lcLi[slot] = li;
+    this.lcH1[slot] = h1;
+    this.lcH2[slot] = h2;
+    this.lcCount++;
     if (!ok) {
+      this.lcNull[slot] = 1;
+      this.lcLen[slot] = 0;
       this.conflictLine = li;
       return false;
     }
-    const forced = this.forcedBuf;
+    this.lcNull[slot] = 0;
+    let cnt = 0;
+    for (let i = 0; i < n; i++) if (this.forcedBuf[i]) cnt++;
+    if (this.lcArenaLen + cnt > this.lcArena.length) {
+      const bigger = new Int32Array(Math.max(this.lcArena.length * 2, this.lcArenaLen + cnt));
+      bigger.set(this.lcArena);
+      this.lcArena = bigger;
+    }
+    const off = this.lcArenaLen;
+    let wpos = off;
     for (let i = 0; i < n; i++) {
-      const f = forced[i];
-      if (!f) continue;
-      const v = cells[i];
-      if (this.val[v] === 0) this.assign(v, f === 1 ? 1 : -1, li, -1);
+      const f = this.forcedBuf[i];
+      if (f) this.lcArena[wpos++] = i * 2 + (f === 1 ? 0 : 1);
+    }
+    this.lcArenaLen = wpos;
+    this.lcOff[slot] = off;
+    this.lcLen[slot] = cnt;
+    for (let t = 0; t < cnt; t++) {
+      const code = this.lcArena[off + t];
+      const v = cells[code >> 1];
+      if (this.val[v] === 0) this.assign(v, (code & 1) === 0 ? 1 : -1, li, -1);
     }
     return true;
   }
@@ -679,55 +862,64 @@ class Solver {
     return lits;
   }
 
-  private shrinkTest(li: number, v: number, lits: number[]): boolean {
+  private shrinkTest(li: number, v: number, lits: number[], skipStart = -1, skipEnd = -1): boolean {
     const line = this.lines[li];
     const lc = this.lineCells;
     lc.fill(0, 0, line.n);
-    for (const l of lits) {
-      const idx = line.pos.get(l >> 1);
-      if (idx !== undefined) lc[idx] = (l & 1) === 1 ? 1 : 2;
+    let h1 = 0;
+    let h2 = 0;
+    const pos = li < this.h ? this.posRow : this.posCol;
+    for (let t = 0; t < lits.length; t++) {
+      if (t >= skipStart && t < skipEnd) continue;
+      const l = lits[t];
+      lc[pos[l >> 1]] = (l & 1) === 1 ? 1 : 2;
+      h1 ^= this.rand1[l ^ 1];
+      h2 ^= this.rand2[l ^ 1];
     }
     this.shrinkBudget--;
     this.work++;
-    let h1 = 0;
-    let h2 = 0;
-    for (let i = 0; i < line.n; i++) {
-      if (lc[i] === 1) {
-        const si = line.cells[i] * 2;
-        h1 ^= this.rand1[si];
-        h2 ^= this.rand2[si];
-      } else if (lc[i] === 2) {
-        const si = line.cells[i] * 2 + 1;
-        h1 ^= this.rand1[si];
-        h2 ^= this.rand2[si];
-      }
-    }
-    const idx = v < 0 ? -1 : (line.pos.get(v) as number);
+    this.dbgShrink++;
+    const idx = v < 0 ? -1 : pos[v];
     const want = v < 0 ? 0 : this.val[v] === 1 ? 1 : 2;
-    const key = (li * 512 + (idx + 1) * 4 + want) * 4294967296 + (h1 >>> 0);
-    const hit = this.shrinkCache.get(key);
-    if (hit !== undefined && hit.h2 === h2) return hit.v;
+    const meta = li * 512 + (idx + 1) * 4 + want;
+    const mask = this.scCap - 1;
+    let slot = (h1 ^ Math.imul(h2, 0x85ebca6b) ^ Math.imul(meta + 1, 0x27d4eb2d)) & mask;
+    while (this.scUsed[slot]) {
+      if (this.scMeta[slot] === meta && this.scH1[slot] === h1 && this.scH2[slot] === h2) {
+        this.dbgShrinkHit++;
+        return this.scVal[slot] === 1;
+      }
+      slot = (slot + 1) & mask;
+    }
     const res =
       v < 0
-        ? !lineBitsetPartial(line.n, line.blocks, lc, this.bsScratch, 0, -1, 0)
-        : lineBitsetPartial(line.n, line.blocks, lc, this.bsScratch, 1, idx, want);
-    if (this.shrinkCache.size > CACHE_CAP) this.shrinkCache.clear();
-    this.shrinkCache.set(key, { h2, v: res });
+        ? !lineAutoPartial(line.n, line.auto, lc, this.bsScratch, 0, -1, 0)
+        : lineAutoPartial(line.n, line.auto, lc, this.bsScratch, 1, idx, want);
+    if (this.scCount > this.scCap * 0.7) {
+      this.scUsed.fill(0);
+      this.scCount = 0;
+      slot = (h1 ^ Math.imul(h2, 0x85ebca6b) ^ Math.imul(meta + 1, 0x27d4eb2d)) & mask;
+      while (this.scUsed[slot]) slot = (slot + 1) & mask;
+    }
+    this.scUsed[slot] = 1;
+    this.scMeta[slot] = meta;
+    this.scH1[slot] = h1;
+    this.scH2[slot] = h2;
+    this.scVal[slot] = res ? 1 : 0;
+    this.scCount++;
     return res;
   }
 
   private shrinkLits(li: number, v: number, lits: number[], isConflict: boolean): number[] {
-    const test = (cand: number[]): boolean =>
-      cand.length > 0 && this.shrinkBudget > 0 && this.shrinkTest(li, isConflict ? -1 : v, cand);
-    let cur = lits.slice();
+    const cur = lits.slice();
     let chunk = Math.max(1, Math.floor(cur.length / 2));
     while (chunk >= 1 && this.shrinkBudget > 0) {
       let i = 0;
       let removed = false;
       while (i < cur.length && this.shrinkBudget > 0) {
-        const cand = cur.slice(0, i).concat(cur.slice(i + chunk));
-        if (cand.length > 0 && test(cand)) {
-          cur = cand;
+        const end = Math.min(cur.length, i + chunk);
+        if (cur.length - (end - i) > 0 && this.shrinkTest(li, isConflict ? -1 : v, cur, i, end)) {
+          cur.splice(i, end - i);
           removed = true;
         } else {
           i += chunk;
@@ -924,9 +1116,23 @@ class Solver {
   }
 
   private probeCandidates(): number[] {
-    const all: number[] = [];
-    for (let v = 0; v < this.nVars; v++) if (this.val[v] === 0) all.push(v);
-    return all.sort((a, b) => this.activity[b] - this.activity[a]).slice(0, PROBE_CANDIDATES);
+    const top: number[] = [];
+    const act = this.activity;
+    for (let v = 0; v < this.nVars; v++) {
+      if (this.val[v] !== 0) continue;
+      const a = act[v];
+      if (top.length >= PROBE_CANDIDATES && a <= act[top[top.length - 1]]) continue;
+      let lo = 0;
+      let hi = top.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (act[top[mid]] >= a) lo = mid + 1;
+        else hi = mid;
+      }
+      top.splice(lo, 0, v);
+      if (top.length > PROBE_CANDIDATES) top.length = PROBE_CANDIDATES;
+    }
+    return top;
   }
 
   // Probe candidates on both values. Returns true when a probing
@@ -958,11 +1164,9 @@ class Solver {
         }
         gains[vi] = this.trail.length - before;
         this.cancelUntil(this.decisionLevel - 1);
-        if (this.work >= this.workBudget) break;
       }
       const score = gains[0] * gains[1] + gains[0] + gains[1];
-      if (!best || score > best.score) best = { v, value: gains[0] >= gains[1] ? 1 : -1, score };
-      if (this.work >= this.workBudget) break;
+      if (!best || score > best.score) best = { v, value: this.phase[v], score };
     }
     if (!best) {
       const v = this.pickBranchVar();
@@ -983,7 +1187,10 @@ class Solver {
   solve(workBudget: number): SolveResult {
     this.workBudget = workBudget;
     if (this.solved) return { ok: true, work: this.work, conflicts: this.conflicts, minU: 0 };
-    for (let li = 0; li < this.lines.length; li++) this.enqueueLine(li);
+    if (!this.started) {
+      this.started = true;
+      for (let li = 0; li < this.lines.length; li++) this.enqueueLine(li);
+    }
     while (true) {
       this.conflictLine = -1;
       this.conflictClause = -1;
@@ -1000,9 +1207,6 @@ class Solver {
         const av = learnt[0] >> 1;
         this.assign(av, (learnt[0] & 1) === 0 ? 1 : -1, -1, ci);
         this.varInc *= 1 / 0.95;
-        if (this.work >= workBudget) {
-          return { ok: false, work: this.work, conflicts: this.conflicts, minU: this.minUnknowns };
-        }
         if (this.conflicts - this.conflictsAtRestart >= 100 * this.luby(this.lubyIdx)) {
           this.lubyIdx++;
           this.conflictsAtRestart = this.conflicts;
@@ -1011,6 +1215,9 @@ class Solver {
         if (this.learnts.length >= this.reduceAt) {
           this.reduceDB();
           this.reduceAt = Math.floor(this.reduceAt * 1.1) + 500;
+        }
+        if (this.work >= workBudget) {
+          return { ok: false, work: this.work, conflicts: this.conflicts, minU: this.minUnknowns };
         }
       } else {
         if (this.unknowns === 0) {
@@ -1029,6 +1236,7 @@ class Solver {
         }
         this.trailLim.push(this.trail.length);
         this.decisionLevel++;
+        this.dbgDecisions++;
         this.assign(r.v, r.value, -1, -1);
       }
     }
@@ -1047,9 +1255,10 @@ class Solver {
 // (ranked by conflicts per work unit, then by fewest unknowns reached).
 // ---------------------------------------------------------------------------
 
-const TOTAL_WORK = 3200000;
+const TOTAL_WORK = 16600000;
 const SMALL_CAP = 600000;
 const PROBE_WORK = 200000;
+const FOCUS_WORK = 4000000;
 const SMALL_AREA = 2500;
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -1094,7 +1303,20 @@ for (const { id, puzzle } of large) {
   run(id, puzzle, Math.min(PROBE_WORK, remaining));
 }
 
-const unsolved = large
+const byConflicts = large
+  .filter(({ id }) => !results.get(id)?.ok)
+  .sort((a, b) => {
+    const ra = results.get(a.id) as SolveResult;
+    const rb = results.get(b.id) as SolveResult;
+    return rb.conflicts - ra.conflicts || ra.minU - rb.minU;
+  });
+
+for (const { id, puzzle } of byConflicts.slice(0, 2)) {
+  if (remaining <= 100000) break;
+  run(id, puzzle, Math.min(FOCUS_WORK, remaining));
+}
+
+const byMinU = large
   .filter(({ id }) => !results.get(id)?.ok)
   .sort((a, b) => {
     const ra = results.get(a.id) as SolveResult;
@@ -1102,14 +1324,9 @@ const unsolved = large
     return ra.minU - rb.minU || rb.conflicts - ra.conflicts;
   });
 
-for (let round = 0; round < 3; round++) {
-  const pending = unsolved.filter(({ id }) => !results.get(id)?.ok);
-  if (pending.length === 0 || remaining <= 100000) break;
-  for (let i = 0; i < pending.length; i++) {
-    if (remaining <= 100000) break;
-    const share = i === 0 ? remaining : Math.floor(remaining / (pending.length - i));
-    run(pending[i].id, pending[i].puzzle, Math.min(Math.max(share, 200000), remaining));
-  }
+for (const { id, puzzle } of byMinU) {
+  if (remaining <= 100000) break;
+  run(id, puzzle, remaining);
 }
 
 for (const { id, puzzle } of puzzles) {
